@@ -1,5 +1,7 @@
 library rich_readmore;
 
+import 'dart:math';
+
 import 'package:flutter/material.dart';
 import 'package:rich_readmore/src/core/helpers/text_span_helper.dart';
 import 'package:rich_readmore/src/data/models/settings.dart';
@@ -139,6 +141,78 @@ class _RichReadMoreTextState extends State<RichReadMoreText> {
     );
   }
 
+  /// The start of [RichReadMoreText.data] that is measured instead of all of
+  /// it: about two lines more than the line limit for text at its smallest
+  /// font size. Null without a line limit or when the text is not longer.
+  /// Its length only decides how often the full text has to be measured
+  /// after all, never where the text is cut.
+  TextSpan? _measuredPrefix(double maxWidth) {
+    final ReadMoreSettings settings = widget.settings;
+    if (settings is! LineModeSettings) return null;
+    final double fontSize = textScaler.scale(_smallestFontSize(
+      widget.data,
+      DefaultTextStyle.of(context).style.fontSize ?? 14,
+    ));
+    // Glyphs average about half the font size wide; a third allows for
+    // narrow ones.
+    final int length =
+        ((settings.trimLines + 2) * maxWidth / (fontSize / 3)).ceil();
+    final int textLength =
+        widget.data.toPlainText(includeSemanticsLabels: false).length;
+    if (textLength <= length) return null;
+    return _cut(widget.data, length).$1;
+  }
+
+  static double _smallestFontSize(InlineSpan span, double inherited) {
+    final double fontSize = span.style?.fontSize ?? inherited;
+    double smallest = fontSize;
+    if (span is TextSpan) {
+      for (final InlineSpan child in span.children ?? const <InlineSpan>[]) {
+        smallest = min(smallest, _smallestFontSize(child, fontSize));
+      }
+    }
+    return smallest;
+  }
+
+  /// [span] up to [length] characters (a placeholder counts as one), every
+  /// span keeping its style, so it lays out like those characters of [span].
+  /// Returns the cut span and how many characters it has.
+  static (TextSpan, int) _cut(TextSpan span, int length) {
+    final String? text = span.text;
+    if (text != null && text.length >= length) {
+      return (
+        TextSpan(
+          text: text.substring(0, length),
+          style: span.style,
+          locale: span.locale,
+        ),
+        length,
+      );
+    }
+    int used = text?.length ?? 0;
+    final List<InlineSpan> children = [];
+    for (final InlineSpan child in span.children ?? const <InlineSpan>[]) {
+      if (used >= length) break;
+      if (child is TextSpan) {
+        final (TextSpan cut, int count) = _cut(child, length - used);
+        children.add(cut);
+        used += count;
+      } else {
+        children.add(child);
+        used += 1;
+      }
+    }
+    return (
+      TextSpan(
+        text: text,
+        style: span.style,
+        locale: span.locale,
+        children: children,
+      ),
+      used,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
@@ -170,10 +244,24 @@ class _RichReadMoreTextState extends State<RichReadMoreText> {
                 textPainter.layout(minWidth: 0, maxWidth: maxWidth);
                 final actionTextSize = textPainter.size;
 
-                // Layout and measure text
-                textPainter.text = widget.data;
+                // Layout and measure text. With a line limit only the lines up
+                // to it matter, so a long text is measured by a prefix
+                // ([_measuredPrefix]) instead of shaping all of it. Lines wrap
+                // from the start, so the prefix's lines up to the limit are
+                // the full text's whenever the prefix runs past the limit;
+                // when it also fills the width, the measured width is the
+                // full text's too. Otherwise the full text is measured.
+                final TextSpan? prefix = _measuredPrefix(maxWidth);
+                textPainter.text = prefix ?? widget.data;
                 textPainter.layout(
                     minWidth: constraints.minWidth, maxWidth: maxWidth);
+                if (prefix != null &&
+                    !(textPainter.didExceedMaxLines &&
+                        textPainter.maxIntrinsicWidth >= maxWidth)) {
+                  textPainter.text = widget.data;
+                  textPainter.layout(
+                      minWidth: constraints.minWidth, maxWidth: maxWidth);
+                }
                 final textSize = textPainter.size;
 
                 int endIndex;
@@ -212,6 +300,7 @@ class _RichReadMoreTextState extends State<RichReadMoreText> {
                 );
 
                 controller.isExpandable = isExpandable;
+                textPainter.dispose();
 
                 return IgnorePointer(
                   ignoring:
